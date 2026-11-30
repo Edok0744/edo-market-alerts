@@ -1784,7 +1784,8 @@ a{text-decoration:none}
             <div>
                 <div class="small">Latest closed candle</div>
                 <div class="pricebig">{{ price }}</div>
-                <div class="small">{{ latest_closed_perth }}</div>
+                <div class="small">Opened: {{ latest_open_perth }}</div>
+                <div class="small">Scheduled close: {{ latest_closed_perth }}</div>
                 {% if market_source %}
                 <div class="small">Data source: {{ market_source }}</div>
                 {% endif %}
@@ -1843,7 +1844,8 @@ a{text-decoration:none}
                 <div class="level">{{ newest['level_text'] }}</div>
                 {% endif %}
                 <div class="pattern-detail" style="color:#f2c94c;margin-top:9px">
-                    Confirmed: {{ newest.get('confirmation_time_perth', '') }}<br>
+                    Candle opened: {{ newest.get('opening_time_perth', '') }}<br>
+                    Confirmed (scheduled close): {{ newest.get('confirmation_time_perth', '') }}<br>
                     {{ newest.get('notification_note', 'Phone alert history unavailable') }}
                 </div>
             </div>
@@ -1875,7 +1877,8 @@ a{text-decoration:none}
                     <div class="level">{{ p['level_text'] }}</div>
                     {% endif %}
                     <div class="pattern-detail" style="color:#f2c94c;margin-top:9px">
-                        Confirmed: {{ p.get('confirmation_time_perth', '') }}<br>
+                        Candle opened: {{ p.get('opening_time_perth', '') }}<br>
+                    Confirmed (scheduled close): {{ p.get('confirmation_time_perth', '') }}<br>
                         {{ p.get('notification_note', 'Phone alert history unavailable') }}
                     </div>
                 </div>
@@ -3636,10 +3639,17 @@ def get_ohlc(symbol, interval, outputsize=140, grp=None):
     cache_key = (grp or "", symbol.upper().strip(), interval)
     now = time.time()
     ttl = ohlc_cache_seconds(interval)
+    if grp in ('FOREX','CFD'):
+        boundary = edo_oanda_boundary(datetime.now(timezone.utc), interval)
+        if boundary and 0 <= now-boundary.timestamp() <= 15*60:
+            ttl = min(ttl, 60)
 
     with _CACHE_LOCK:
         cached = _OHLC_CACHE.get(cache_key)
-        if cached and now - cached["saved_at"] < ttl and len(cached["candles"]) >= outputsize:
+        boundary = (edo_oanda_boundary(datetime.now(timezone.utc), interval)
+                    if grp in ('FOREX','CFD') else None)
+        crosses_boundary = bool(cached and boundary and cached['saved_at'] < boundary.timestamp() <= now)
+        if cached and not crosses_boundary and now - cached["saved_at"] < ttl and len(cached["candles"]) >= outputsize:
             return cached["candles"][-outputsize:], None
 
     if grp in ('FOREX','CFD'):
@@ -6331,6 +6341,57 @@ def apply_edo_8h_daily_context_rule(candles, interval, setups):
     return out
 
 
+# V20: candle clock helpers only; raw candle timestamps remain opening times.
+def edo_oanda_boundary(now_utc, interval):
+    """Latest scheduled OANDA boundary, using the New York session clock."""
+    ny = now_utc.astimezone(ZoneInfo('America/New_York'))
+    session = ny.replace(hour=17, minute=0, second=0, microsecond=0)
+    if session > ny:
+        session -= timedelta(days=1)
+    if interval == '1week':
+        boundary = session - timedelta(days=(session.weekday()-4)%7)
+    elif interval == '1month':
+        # Month boundaries use the native calendar alignment; no fixed 30-day duration.
+        boundary = session.replace(day=1)
+        if session.day == 1 and ny < boundary:
+            boundary = (boundary-timedelta(days=1)).replace(day=1)
+    else:
+        seconds = interval_seconds(interval)
+        if not seconds:
+            return None
+        boundary = session + timedelta(seconds=int((ny-session).total_seconds()//seconds)*seconds)
+    return boundary.astimezone(timezone.utc)
+
+
+def edo_signal_close_utc(value, interval, grp=None):
+    start = parse_candle_utc(value)
+    if start is None:
+        return None
+    if grp in ('FOREX', 'CFD') and interval != '1month':
+        seconds = interval_seconds(interval)
+        if seconds:
+            # Wall-clock arithmetic preserves New York DST alignment.
+            return (start.astimezone(ZoneInfo('America/New_York')) + timedelta(seconds=seconds)).astimezone(timezone.utc)
+    if interval == '1month' and grp in ('FOREX', 'CFD'):
+        ny = start.astimezone(ZoneInfo('America/New_York'))
+        # Some native bars are labelled at 17:00 on the previous month end.
+        if ny.day == 1 or (ny+timedelta(days=1)).day == 1:
+            if ny.day == 1:
+                y,m = (ny.year+1,1) if ny.month==12 else (ny.year,ny.month+1)
+                end = ny.replace(year=y,month=m,day=1)
+            else:
+                first = ny+timedelta(days=1)
+                y,m = (first.year+1,1) if first.month==12 else (first.year,first.month+1)
+                end = first.replace(year=y,month=m,day=1)-timedelta(days=1)
+            return end.astimezone(timezone.utc)
+    return pattern_candle_close_utc(value, interval)
+
+
+def edo_signal_close_perth(value, interval, grp=None):
+    end = edo_signal_close_utc(value, interval, grp)
+    return format_signal_time_perth(end) if end else 'Unavailable'
+
+
 def format_signal_time_perth(value):
     """Display a stored UTC candle timestamp in Perth local time (AWST)."""
     if not value:
@@ -6435,7 +6496,7 @@ def detect_audusd_daily_railway_tracks(candles, confirmation_index):
     }
 
 
-def describe_setup(p, interval=None):
+def describe_setup(p, interval=None, grp=None):
     bullish = p["direction"] == "bullish"
     icon = "🟢" if bullish else "🔴"
     css = "buy" if bullish else "sell"
@@ -6466,7 +6527,7 @@ def describe_setup(p, interval=None):
         detail = f"Railway Tracks • {p.get('body_similarity_pct',0):.0f}% body match"
         level_text = (
             f"First candle: {format_signal_time_perth(p.get('first_date',''))} • "
-            f"Confirmed: {format_signal_time_perth(p.get('confirmation_date',''))} • "
+            f"Confirmed: {edo_signal_close_perth(p.get('confirmation_date',''), interval, grp)} • "
             f"Close: {p['confirmation_close']:.5f}"
         )
     elif p["name"] == "S/R GAP RETEST SETUP":
@@ -6615,7 +6676,9 @@ def describe_setup(p, interval=None):
         "css": css,
         "direction": p["direction"],
         "confirmation_date": p.get("confirmation_date", ""),
-        "confirmation_time_perth": format_signal_time_perth(p.get("confirmation_date", "")),
+        "confirmation_time_perth": edo_signal_close_perth(p.get("confirmation_date", ""), interval, grp),
+        "opening_time_perth": format_signal_time_perth(p.get("confirmation_date", "")),
+        "original_pattern_name": p["name"],
         "confirmed": True,
         "score": p.get("score", 0),
     }
@@ -7879,7 +7942,7 @@ def attach_pattern_push_history(symbol, interval, patterns):
 
     by_key = {(r["pattern_name"], r["direction"], r["confirmation_date"]): r for r in rows}
     for p in patterns:
-        original_name = ("TREND PULLBACK SETUP" if p.get("name") == "4H PULLBACK ENTRY"
+        original_name = p.get("original_pattern_name") or ("TREND PULLBACK SETUP" if p.get("name") == "4H PULLBACK ENTRY"
                          else p.get("name", ""))
         key = (original_name, p.get("direction", ""), p.get("confirmation_date", ""))
         row = by_key.get(key)
@@ -8882,7 +8945,7 @@ def build_pattern_signal(symbol, interval, grp="FOREX", force_refresh=False):
         pattern_analysis={}
     described_patterns=[]
     for p in found[:4]:
-        described=describe_setup(p,interval)
+        described=describe_setup(p,interval,grp)
         described['analysis']=pattern_analysis.get(id(p),{'score':None,'rating':'Unavailable',
             'higher':'Unknown','rr_text':'Unavailable','volatility':'Unavailable',
             'history':'Collecting data','reason':'Analysis temporarily unavailable',
@@ -9122,7 +9185,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
     # Even if persistent monitor state was delayed, never send a historical
     # H4/H8/Daily FXCM setup as though it had just happened.
     if str(grp).upper() in {"FOREX", "CFD"} and interval in {"4h", "8h", "1day"}:
-        close_utc = pattern_candle_close_utc(latest_closed_date, interval)
+        close_utc = edo_signal_close_utc(latest_closed_date, interval, grp)
         if close_utc is not None:
             now_utc = datetime.now(timezone.utc)
             seconds = interval_seconds(interval) or 0
@@ -9142,7 +9205,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
     # pattern_candle_close_utc interpretation is retained rather than
     # guessing a new broker candle boundary here. Validate exact FXCM session
     # alignment separately against the Railway candle helper.
-    close_utc = pattern_candle_close_utc(latest_closed_date, interval)
+    close_utc = edo_signal_close_utc(latest_closed_date, interval, grp)
     maximum_alert_lag_seconds = {
         "3h": 2 * 3600, "4h": 2 * 3600, "8h": 2 * 3600,
         "12h": 2 * 3600, "1day": 2 * 3600,
@@ -9329,7 +9392,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
             rr_side = "BUY" if bullish else "SELL"
             push_body = (
                 f"RR — RAILWAY TRACKS confirmed on AUD/USD DAILY "
-                f"({format_signal_time_perth(confirmation_date)}). "
+                f"({edo_signal_close_perth(confirmation_date, interval, grp)}). "
                 f"Two adjacent fully CLOSED opposite-colour Daily candles formed at the end of a clear "
                 f"{p.get('run_direction','')} run with roughly similar real bodies "
                 f"({p.get('body_similarity_pct',0):.0f}% size match). "
@@ -9349,7 +9412,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
             if p.get("diagonal"):
                 push_body = (
                     f"DIAGONAL {zone_word} Gap-Retest on the NEWEST CLOSED {tf_label} candle "
-                    f"({format_signal_time_perth(confirmation_date)}). "
+                    f"({edo_signal_close_perth(confirmation_date, interval, grp)}). "
                     f"At least two separated historical swing touches establish a clear trendline; "
                     f"price moved away and retested it (touch {p.get('trendline_touches',3)}). "
                     f"Opposite-colour confirmation closed {p.get('penetration', 0):.0f}% "
@@ -9359,7 +9422,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
             elif p.get('gap_no_sr_required'):
                 push_body = (
                     f"GAP RETEST confirmed on the NEWEST CLOSED {tf_label} candle "
-                    f"({format_signal_time_perth(confirmation_date)}). "
+                    f"({edo_signal_close_perth(confirmation_date, interval, grp)}). "
                     f"Prior price swing moved away and price returned "
                     f"{p.get('retest_depth_pct', 0):.0f}% of that leg. "
                     f"Closed opposite-colour confirmation: {p.get('penetration', 0):.0f}%. "
@@ -9369,7 +9432,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
             else:
                 push_body = (
                 f"{p['name']} confirmed on the NEWEST CLOSED {tf_label} candle "
-                f"({format_signal_time_perth(confirmation_date)}). "
+                f"({edo_signal_close_perth(confirmation_date, interval, grp)}). "
                 f"Established {zone_word} on the left, price moved clearly away, "
                 f"then returned after separation to retest the same zone. "
                 f"Second-touch depth: {p.get('retest_depth_pct', 0):.0f}% back toward the original level. "
@@ -9397,7 +9460,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
                 )
             push_body = (
                 f"TREND PULLBACK SETUP confirmed on the NEWEST CLOSED {tf_label} candle "
-                f"({format_signal_time_perth(confirmation_date)}). "
+                f"({edo_signal_close_perth(confirmation_date, interval, grp)}). "
                 f"{market_text}"
                 f"{run_count} {pullback_colour} CLOSED candles pulled against that direction, "
                 f"then the opposite-colour {confirmation_colour} confirmation candle fully CLOSED. "
@@ -9408,7 +9471,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
         else:
             push_body = (
                 f"{p['name']} confirmed on the NEWEST CLOSED {tf_label} candle "
-                f"({format_signal_time_perth(confirmation_date)}). "
+                f"({edo_signal_close_perth(confirmation_date, interval, grp)}). "
                 f"{trend_line}"
                 f"{direction_word} possibility. Review the chart before trading."
             )
@@ -9422,12 +9485,16 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
         ready_sound = READY_PUSH_SOUND
         ready_priority = 1
 
-        accepted = send_push(
-            f"{icon} {symbol} [{grp}] — {p['edo_range_label'] if p.get('edo_range_entry') else p['name']}",
-            range_line + push_body,
-            sound=ready_sound,
-            priority=ready_priority
-        )
+        try:
+            accepted = send_push(
+                f"{icon} {symbol} [{grp}] — {p['edo_range_label'] if p.get('edo_range_entry') else p['name']}",
+                range_line + push_body,
+                sound=ready_sound,
+                priority=ready_priority
+            )
+        except Exception as exc:
+            print('pattern push exception', type(exc).__name__, flush=True)
+            accepted = False
         try:
             with db_conn() as c:
                 c.execute(
@@ -9857,6 +9924,7 @@ def pattern_signal_monitor():
     }
 
     last_checked = {}
+    last_attempted = {}
 
     while True:
         try:
@@ -9903,13 +9971,21 @@ def pattern_signal_monitor():
                     key = (grp, symbol, interval)
                     previous = last_checked.get(key, 0.0)
                     due = due_seconds.get(interval, 30 * 60)
-
-                    if now_ts - previous >= due:
+                    boundary = (edo_oanda_boundary(datetime.fromtimestamp(now_ts, timezone.utc), interval)
+                                if grp in ('FOREX','CFD') else None)
+                    boundary_ts = boundary.timestamp() if boundary else 0.0
+                    # Avoid hammering closed FX markets. One prompt scan per boundary;
+                    # normal retries/cadence remain in force after that scan.
+                    urgent = (boundary and 45 <= now_ts-boundary_ts <= 15*60
+                              and previous < boundary_ts
+                              and now_ts-last_attempted.get(key,0) >= 60
+                              and not forex_weekend_closed())
+                    if urgent or (now_ts - previous >= due and now_ts-last_attempted.get(key,0) >= 60):
                         # Oldest/most-overdue jobs first.
                         overdue = now_ts - previous - due
-                        jobs.append((overdue, symbol, grp, interval, key))
+                        jobs.append((overdue, symbol, grp, interval, key, due, bool(urgent)))
 
-            jobs.sort(reverse=True, key=lambda x: x[0])
+            jobs.sort(reverse=True, key=lambda x: (x[6], x[0]))
 
             if not jobs:
                 time.sleep(20)
@@ -9917,13 +9993,14 @@ def pattern_signal_monitor():
 
             # Process only ONE job, then yield. This is deliberate so a user
             # opening Trend or Signal is not stuck behind a large background batch.
-            _, symbol, grp, interval, key = jobs[0]
+            _, symbol, grp, interval, key, due, urgent = jobs[0]
 
             # Check again immediately before consuming an API call.
             if manual_api_priority_active():
                 time.sleep(10)
                 continue
 
+            last_attempted[key] = time.time()
             setups, latest_closed_date, error = collect_closed_pattern_setups(
                 symbol, interval, grp
             )
@@ -9933,6 +10010,12 @@ def pattern_signal_monitor():
             # A failed API read is not a completed pattern scan. Revisit after
             # a short backoff instead of waiting another whole timeframe cycle.
             last_checked[key] = time.time() if not error else time.time() - max(0, due - 120)
+            if urgent and not error and interval in ('4h','8h','1day'):
+                actual_close = edo_signal_close_utc(latest_closed_date, interval, grp)
+                expected = edo_oanda_boundary(datetime.now(timezone.utc), interval)
+                if actual_close and expected and actual_close < expected:
+                    last_checked[key] = min(last_checked[key], expected.timestamp()-1)
+
 
             if error:
                 print("pattern monitor error", symbol, interval, error)
@@ -11817,11 +11900,11 @@ def build_trend_scan(symbol, grp=None):
          'state': weekly_state, 'icon': '',
          'css': 'bull' if weekly_state == 'Bullish' else 'bear' if weekly_state == 'Bearish' else 'mixed',
          'reference_only': True, 'closed_time': w_closed[-1].get('datetime', ''),
-         'closed_time_perth': format_closed_candle_perth(w_closed[-1], '1week')},
+         'closed_time_perth': edo_signal_close_perth(w_closed[-1].get('datetime'), '1week', grp)},
         {'label': 'Daily trigger-line confirmation', 'interval': '1day',
          'state': daily_state, 'icon': icon, 'css': css, 'reference_only': False,
          'closed_time': event['break_candle'].get('datetime', '') if event else '',
-         'closed_time_perth': (format_closed_candle_perth(event['break_candle'], '1day')
+         'closed_time_perth': (edo_signal_close_perth(event['break_candle'].get('datetime'), '1day', grp)
                                if event else 'Awaiting Daily confirmation')}
     ]
     summary_display = ('RANGING — ' + range_source
@@ -12483,7 +12566,8 @@ def signal(i):
         selected_label=allowed[selected_tf],
         price=f"{data['price']:.5f}",
         latest_closed_date=data.get('latest_closed_date', ''),
-        latest_closed_perth=format_signal_time_perth(data.get('latest_closed_date', '')),
+        latest_closed_perth=edo_signal_close_perth(data.get('latest_closed_date', ''), selected_tf, f['grp']),
+        latest_open_perth=format_signal_time_perth(data.get('latest_closed_date', '')),
         market_source=data.get('market_source', ''),
         weekly_spike=data.get('weekly_spike'),
         signal=data['signal'],
