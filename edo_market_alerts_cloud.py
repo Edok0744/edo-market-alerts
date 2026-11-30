@@ -1726,6 +1726,9 @@ a{text-decoration:none}
     margin-top:10px;
 }
 .pricebig{font-size:22px;font-weight:900}
+.candle-ohlc{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;margin:9px 0;max-width:350px}
+.candle-ohlc>div{display:flex;flex-direction:column;gap:2px;background:rgba(255,255,255,.055);border-radius:7px;padding:6px 9px;min-width:0}
+.candle-ohlc strong{font-size:15px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .badge{
     display:inline-block;
     padding:5px 9px;
@@ -1784,6 +1787,14 @@ a{text-decoration:none}
             <div>
                 <div class="small">Latest closed candle</div>
                 <div class="pricebig">{{ price }}</div>
+                {% if latest_ohlc %}
+                <div class="candle-ohlc" aria-label="Latest fully closed candle OHLC">
+                    {% for label, value in latest_ohlc %}
+                    <div><span class="small">{{ label }}</span><strong>{{ value }}</strong></div>
+                    {% endfor %}
+                </div>
+                <div class="small" style="margin-top:6px">Candle: {{ latest_candle_colour }}{% if native_granularity %} · OANDA granularity: {{ native_granularity }}{% endif %}</div>
+                {% endif %}
                 <div class="small">Opened: {{ latest_open_perth }}</div>
                 <div class="small">Scheduled close: {{ latest_closed_perth }}</div>
                 {% if market_source %}
@@ -3635,7 +3646,7 @@ CORE_PATTERN_INTERVALS = SR_GAP_RETEST_INTERVALS
 
 
 def get_ohlc(symbol, interval, outputsize=140, grp=None):
-    """Download OHLC oldest -> newest. CFDs use FXCM Bid Daily/Weekly; Crypto uses Bybit."""
+    """Download OHLC oldest -> newest. Forex/CFD use OANDA Bid; Crypto uses Bybit."""
     cache_key = (grp or "", symbol.upper().strip(), interval)
     now = time.time()
     ttl = ohlc_cache_seconds(interval)
@@ -8954,6 +8965,10 @@ def build_pattern_signal(symbol, interval, grp="FOREX", force_refresh=False):
 
     data = {
         "price": closed_candles[-1]["close"],
+        # V21: display the very same completed candle used by the detectors.
+        "latest_ohlc": {key: closed_candles[-1][key] for key in ("open", "high", "low", "close")},
+        "latest_candle_colour": candle_colour(closed_candles[-1]).capitalize(),
+        "native_granularity": OANDA_INTERVALS.get(interval, "") if grp in ("FOREX", "CFD") else "",
         "latest_closed_date": latest_closed_date,
         "market_source": closed_candles[-1].get("_source_label", ""),
         "weekly_spike": weekly_spike,
@@ -12488,6 +12503,10 @@ def signal(i):
         selected_tf = "4h" if f['grp'] == 'CRYPTO' else "8h"
 
     force_refresh = request.args.get('refresh') == '1'
+    # V21: explicit Scan Again must also refresh the selected OANDA OHLC cache.
+    # Do not alter the background scanner or any strategy logic.
+    if force_refresh and f['grp'] in ('FOREX', 'CFD'):
+        clear_ohlc_cache_for_symbol(f['symbol'], f['grp'], (selected_tf,))
     data, error = build_pattern_signal(
         f['symbol'],
         selected_tf,
@@ -12565,6 +12584,10 @@ def signal(i):
         expand_analysis=request.args.get('analysis')=='1',
         selected_label=allowed[selected_tf],
         price=f"{data['price']:.5f}",
+        latest_ohlc=[(key.capitalize(), f"{data['latest_ohlc'][key]:.5f}")
+                     for key in ('open', 'high', 'low', 'close')] if data.get('latest_ohlc') else [],
+        latest_candle_colour=data.get('latest_candle_colour', ''),
+        native_granularity=data.get('native_granularity', ''),
         latest_closed_date=data.get('latest_closed_date', ''),
         latest_closed_perth=edo_signal_close_perth(data.get('latest_closed_date', ''), selected_tf, f['grp']),
         latest_open_perth=format_signal_time_perth(data.get('latest_closed_date', '')),
