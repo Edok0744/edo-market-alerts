@@ -974,7 +974,7 @@ style="background:{{ colors[f['grp']] }}22;color:{{ colors[f['grp']] }}">
 <a href="/signal/{{f['id']}}?view=1" title="WAIT timeframes: {{ waiting_tfs|join(', ') }} — open Price Action" aria-label="WAIT on {{ waiting_tfs|join(', ') }}">
 <span class="saved-wait-dot" aria-hidden="true"></span></a>
 {% endif %}
-{% set saved_ts = trend_statuses.get(f['symbol'], '') %}
+{% set saved_ts = trend_statuses.get(f['symbol'], '') or '' %}
 {% set saved_snap = trend_snapshots.get(f['symbol'], {}) %}
 {% set saved_weekly = saved_snap.get('Weekly', '') %}
 {% set saved_daily = saved_snap.get('Daily', '') %}
@@ -991,6 +991,12 @@ style="background:{{ colors[f['grp']] }}22;color:{{ colors[f['grp']] }}">
 <a class="saved-fulltrend trend-mixed-status" href="/trend/{{f['id']}}" title="Weekly and Daily trend disagree">⚠️ {{saved_ts}}</a>
 {% elif saved_ts.endswith('— UNCONFIRMED') %}
 <a class="saved-fulltrend trend-unconfirmed-status" href="/trend/{{f['id']}}" title="Weekly direction unconfirmed">{{saved_ts}}</a>
+{% elif saved_ts == 'MIXED / WAIT' %}
+<a class="saved-fulltrend trend-mixed-status" href="/trend/{{f['id']}}" title="No confirmed main trend; open Trend page for details">↔ MIXED / WAIT</a>
+{% elif not saved_ts %}
+<a class="saved-fulltrend trend-unconfirmed-status" href="/trend/{{f['id']}}" title="No stored trend result yet; open Trend page to check data and confirmation">TREND PENDING</a>
+{% else %}
+<a class="saved-fulltrend trend-unconfirmed-status" href="/trend/{{f['id']}}" title="Current stored trend status">{{saved_ts}}</a>
 {% endif %}
 {% set wd_state = weekly_daily_alignments.get((f['symbol'], f['grp']), '') %}
 {% if wd_state == 'BULLISH' and saved_ts != 'FULL BULLISH' %}
@@ -998,7 +1004,7 @@ style="background:{{ colors[f['grp']] }}22;color:{{ colors[f['grp']] }}">
 {% elif wd_state == 'BEARISH' and saved_ts != 'FULL BEARISH' %}
 <span class="weekly-daily-inline-arrow down" title="BEARISH — INLINE: Weekly body break + closed Daily below trigger line">↓ BEARISH — INLINE</span>
 {% endif %}
-{% if saved_mixed and saved_ts != 'RANGING' and not saved_ts.endswith('— MIXED') %}
+{% if saved_mixed and saved_ts not in ('RANGING', 'MIXED / WAIT') and not saved_ts.endswith('— MIXED') %}
 <span class="saved-mixed-warning" role="img" aria-label="Mixed trend: Daily {{ saved_daily }}, Weekly {{ saved_weekly }}" title="⚠️ Mixed trend — Daily: {{ saved_daily }}; Weekly: {{ saved_weekly }}">⚠️</span>
 {% endif %}
 </div>
@@ -1136,6 +1142,12 @@ Target {{m['direction']}} {{m['target']}}
 {% elif m['triggered'] and ts and ts.endswith('— MIXED') %}
 <div class="fulltrend fullmixed">⚠️ {{ts}}</div>
 {% elif m['triggered'] and ts and ts.endswith('— UNCONFIRMED') %}
+<div class="fulltrend fullunconfirmed">{{ts}}</div>
+{% elif m['triggered'] and ts == 'MIXED / WAIT' %}
+<div class="fulltrend fullmixed">↔ MIXED / WAIT</div>
+{% elif m['triggered'] and not ts %}
+<div class="fulltrend fullunconfirmed">TREND PENDING</div>
+{% elif m['triggered'] and ts %}
 <div class="fulltrend fullunconfirmed">{{ts}}</div>
 {% endif %}
 
