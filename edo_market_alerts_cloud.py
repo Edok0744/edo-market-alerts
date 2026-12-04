@@ -814,7 +814,7 @@ a{text-decoration:none}
 <div class="wrap">
 
 <h1>📈 EDO MARKET ALERTS</h1>
-<div style="margin:8px 0"><a href="/trade-history" style="text-decoration:none"><button type="button" title="Trade history — MT5 integration pending">📜 Trade History</button></a></div>
+<div style="margin:8px 0"><a href="/trade-history" style="text-decoration:none"><button type="button" title="MT5 closed-position performance">📜 Trade History</button></a></div>
 <div class="small">Forex • Crypto • CFD • Cloud price alarms</div>
 
 <div class="card">
@@ -12858,19 +12858,93 @@ def edo_history_logout():
     return resp
 
 
+# V23: isolated, read-only MT5 performance integration.
+import math
+
+
+def edo_perf_db(c):
+    c.execute('CREATE TABLE IF NOT EXISTS edo_mt5_performance (account TEXT PRIMARY KEY, updated INTEGER NOT NULL, payload TEXT NOT NULL)')
+
+
+@APP.post('/api/mt5-performance')
+def edo_perf_import():
+    token = os.environ.get('EDO_MT5_SYNC_TOKEN', '')
+    if len(token) < 32 or not hmac.compare_digest(request.headers.get('Authorization', '').encode(), ('Bearer '+token).encode()):
+        return jsonify(ok=False, error='Unauthorized'), 401
+    if request.content_length is None or request.content_length > 8_000_000:
+        return jsonify(ok=False, error='Invalid payload size'), 413
+    try:
+        p = request.get_json()
+        account = p['account']
+        if not isinstance(account, str) or len(account)!=64 or any(x not in '0123456789abcdef' for x in account): raise ValueError()
+        if p['mode'] not in ('LIVE','DEMO','CONTEST'): raise ValueError()
+        currency = p['currency']
+        if not isinstance(currency,str) or not currency.isascii() or not currency.isalnum() or len(currency)>12: raise ValueError()
+        def number(x):
+            v=float(x)
+            if not math.isfinite(v) or abs(v)>1e12: raise ValueError()
+            return v
+        rows=p['trades']
+        if not isinstance(rows,list) or len(rows)>50000: raise ValueError()
+        clean=[]; seen=set()
+        for r in rows:
+            ticket=str(r['id']); symbol=r['symbol']; stamp=int(r['time'])
+            if not ticket.isdigit() or len(ticket)>24 or ticket in seen or not isinstance(symbol,str) or not 0<len(symbol)<=64 or not 0<stamp<=time.time()+86400: raise ValueError()
+            seen.add(ticket)
+            clean.append(dict(id=ticket,symbol=symbol,time=stamp,net=number(r['net'])))
+        payload=dict(account=account,mode=p['mode'],currency=currency,balance=number(p['balance']),equity=number(p['equity']),excluded=max(0,int(p['excluded'])),trades=clean)
+        with db_conn() as c:
+            edo_perf_db(c)
+            c.execute('INSERT INTO edo_mt5_performance VALUES (?,?,?) ON CONFLICT(account) DO UPDATE SET updated=excluded.updated,payload=excluded.payload',(account,int(time.time()),json.dumps(payload,allow_nan=False)))
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return jsonify(ok=False,error='Invalid snapshot'),400
+    return jsonify(ok=True, imported=len(clean))
+
+
+def edo_perf_stats(rows):
+    rows=sorted(rows,key=lambda r:(r['time'],r['id']))
+    total=peak=dd=0.0; curve=[0.0]; pairs={}; wins=losses=0; grosswin=grossloss=0.0
+    for r in rows:
+        n=r['net']; total+=n; peak=max(peak,total); dd=max(dd,peak-total); curve.append(total)
+        pairs[r['symbol']]=pairs.get(r['symbol'],0)+n
+        if n>0: wins+=1; grosswin+=n
+        elif n<0: losses+=1; grossloss-=n
+    lo=min(curve); hi=max(curve); span=max(hi-lo,1e-9)
+    # Keep rendering bounded for long histories, retaining full-resolution statistics.
+    step=max(1,len(curve)//800)
+    indices=sorted(set([0,len(curve)-1]+list(range(0,len(curve),step))))
+    points=' '.join(f'{40+720*i/max(1,len(curve)-1):.2f},{20+180*(hi-curve[i])/span:.2f}' for i in indices)
+    return dict(net=total,dd=dd,wins=wins,losses=losses,count=len(rows),rate=100*wins/len(rows) if rows else None,pf=grosswin/grossloss if grossloss else None,points=points,lo=lo,hi=hi,pairs=sorted(pairs.items(),key=lambda x:x[1],reverse=True),zero=20+180*hi/span)
+
+
 @APP.route('/trade-history')
 def edo_history_page():
     if not EDO_HISTORY_PASSWORD:
         return ('Trade History is not configured.', 503)
     if not edo_history_auth_ok():
         return redirect('/trade-history/login')
-    return render_template_string('''<!doctype html><html><head>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>EdoSignal Trade History</title>
-    <style>body{background:#07111f;color:#eef6ff;font-family:Arial,sans-serif;max-width:760px;margin:auto;padding:18px} .card{background:#0d1b2a;border-radius:18px;padding:16px;margin:12px 0} a{color:#5dade2} button{padding:10px;border:0;border-radius:9px}</style>
-    </head><body><a href="/">← Back</a><h2>📜 Trade History</h2>
-    <div class="card"><b>OANDA ONE / MetaTrader 5</b><p>No trades imported. View your actual trading history in MetaTrader 5. Automatic MT5 history integration is not configured.</p></div>
-    <form method="post" action="/trade-history/logout"><button>Sign out</button></form></body></html>'''), 200, {'Cache-Control':'no-store'}
+    with db_conn() as c:
+        edo_perf_db(c)
+        snapshots=[(r['updated'],json.loads(r['payload'])) for r in c.execute('SELECT updated,payload FROM edo_mt5_performance ORDER BY updated DESC')]
+    selected=request.args.get('account','')
+    current=next(((u,p) for u,p in snapshots if p['account']==selected),next(((u,p) for u,p in snapshots if p['mode']=='LIVE'),snapshots[0] if snapshots else (0,None)))
+    updated,p=current
+    period=request.args.get('period','all'); periods={'30':'1M','90':'3M','180':'6M','365':'1Y','all':'All'}
+    if period not in periods: period='all'
+    cutoff=0 if period=='all' else time.time()-int(period)*86400
+    stats=edo_perf_stats([r for r in p['trades'] if r['time']>=cutoff]) if p else None
+    stamp=datetime.fromtimestamp(updated,ZoneInfo('Australia/Perth')).strftime('%d %b %Y %H:%M AWST') if updated else ''
+    return render_template_string('''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>EdoSignal Performance</title><style>
+    body{background:#07111f;color:#eef6ff;font:16px Arial,sans-serif;max-width:850px;margin:auto;padding:16px} .card{background:#14243a;border-radius:14px;padding:16px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.metric{font-size:24px;font-weight:bold;margin:6px 0}.muted{color:#b8c9df;font-size:13px}.up{color:#55e1a5}.down{color:#ff8790}a{color:#8acaff}button,select,.tab{background:#284463;color:white;padding:9px;border:0;border-radius:7px;text-decoration:none}.active{background:#1767ad}.tabs{display:flex;gap:6px;flex-wrap:wrap}table{width:100%;border-collapse:collapse}td,th{padding:9px;text-align:left;border-bottom:1px solid #33465b}td:last-child{text-align:right}svg{width:100%;height:auto}</style></head><body><a href="/">← Back</a><h2>Trading Performance · V23</h2>
+    {% if not p %}<div class="card">No MT5 performance data received yet. Start the read-only desktop bridge. No results are estimated.</div>{% else %}
+    <form method="get"><input type="hidden" name="period" value="{{period}}"><select name="account" onchange="this.form.submit()">{% for u,a in snapshots %}<option value="{{a.account}}" {% if a.account==p.account %}selected{% endif %}>{{a.mode}} · {{a.currency}} · {{a.account[:8]}}</option>{% endfor %}</select><noscript><button>View</button></noscript></form>
+    <p class="muted">Last sync: {{stamp}} · {% if stale %}<span class="down">Offline / stale data</span>{% else %}Recently synced{% endif %} · Account currency {{p.currency}}</p>
+    <div class="grid"><div class="card"><div class="muted">Last reported balance</div><div class="metric">{{'%.2f'|format(p.balance)}}</div></div><div class="card"><div class="muted">Last reported equity</div><div class="metric">{{'%.2f'|format(p.equity)}}</div></div></div>
+    <div class="tabs">{% for k,v in periods.items() %}<a class="tab {% if k==period %}active{% endif %}" href="?account={{p.account}}&period={{k}}">{{v}}</a>{% endfor %}</div>
+    <div class="card"><div class="muted">Net realised P/L · fully closed positions</div><div class="metric {{'up' if s.net>=0 else 'down'}}">{{'%+.2f'|format(s.net)}} {{p.currency}}</div>{% if s.count %}<svg viewBox="0 0 780 225" role="img" aria-label="Cumulative realised profit by closed position"><line x1="40" x2="760" y1="{{s.zero}}" y2="{{s.zero}}" stroke="#8193aa" stroke-dasharray="5 5"/><polyline points="{{s.points}}" fill="none" stroke="{{'#55e1a5' if s.net>=0 else '#ff8790'}}" stroke-width="3"/><text x="40" y="14" fill="#b8c9df" font-size="12">{{'%.2f'|format(s.hi)}}</text><text x="40" y="218" fill="#b8c9df" font-size="12">{{'%.2f'|format(s.lo)}} · Start → latest close</text></svg>{% else %}<p>No fully closed positions in this period.</p>{% endif %}</div>
+    <div class="grid"><div class="card"><div class="muted">Closed positions</div><div class="metric">{{s.count}}</div></div><div class="card"><div class="muted">Win rate</div><div class="metric">{{'%.1f%%'|format(s.rate) if s.rate is not none else '—'}}</div></div><div class="card"><div class="muted">Wins / losses</div><div class="metric">{{s.wins}} / {{s.losses}}</div></div><div class="card"><div class="muted">Profit factor</div><div class="metric">{{'%.2f'|format(s.pf) if s.pf is not none else '—'}}</div></div><div class="card"><div class="muted">Realised drawdown (cash)</div><div class="metric down">{{'%.2f'|format(s.dd)}}</div></div><div class="card"><div class="muted">Breakeven</div><div class="metric">{{s.count-s.wins-s.losses}}</div></div></div>
+    <div class="card"><b>Performance by symbol</b><table>{% for symbol,net in s.pairs %}<tr><td>{{symbol}}</td><td class="{{'up' if net>=0 else 'down'}}">{{'%+.2f'|format(net)}}</td></tr>{% else %}<tr><td>No closed positions</td></tr>{% endfor %}</table></div>
+    <p class="muted">Includes position-linked profit, swap, commission and fees. Deposits/withdrawals excluded. Open, incomplete and reversal positions are not counted; {{p.excluded}} historical position groups excluded in latest snapshot. Separate account-level charges may be absent. Drawdown is realised P/L only, not intratrade equity. No percentage return is estimated without verified cash-flow history.</p>{% endif %}<form method="post" action="/trade-history/logout"><button>Sign out</button></form></body></html>''',p=p,s=stats,snapshots=snapshots,periods=periods,period=period,stamp=stamp,stale=time.time()-updated>180),200,{'Cache-Control':'no-store'}
 
 
 
