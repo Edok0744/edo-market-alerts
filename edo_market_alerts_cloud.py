@@ -1690,6 +1690,7 @@ a{text-decoration:none}
 .neutral{color:#8ca7bf}
 .entry4h{color:#aeb8c2}
 .rrblue{color:#4da3ff}
+.weeklygapgold{color:#eab308}
 .starcyan{color:#22e6db}
 .monthlypink{color:#FF4FD8;text-shadow:0 0 10px rgba(255,79,216,.33)}
 .error{color:#ff8a96;font-weight:800}
@@ -6525,7 +6526,11 @@ def describe_setup(p, interval=None, grp=None):
     css = "buy" if bullish else "sell"
     direction_word = "Bullish" if bullish else "Bearish"
 
-    if p['name'] == EDO_MONTHLY_SMALL_REVERSAL_NAME:
+    if p['name'] == 'GAP SIGNAL':
+        icon, css = '🟡', 'weeklygapgold'
+        detail = f"Clean Weekly gap after a {p['run_direction']} trend • middle wick excluded • closed confirmation"
+        level_text = f"Gap: {p['gap_low']:.5f} – {p['gap_high']:.5f} • Close: {p['confirmation_close']:.5f}"
+    elif p['name'] == EDO_MONTHLY_SMALL_REVERSAL_NAME:
         icon, css = ('🩷↑' if bullish else '🩷↓'), 'monthlypink'
         detail = (f"Monthly reversal • {p['run_count']} {p['run_colour']} pullback candles "
                   f"• small turning body {p['small_body_pct']:.0f}% of pullback average "
@@ -8560,6 +8565,51 @@ def edo_add_analysis(grp,symbol,interval,closed_candles,found):
         a['history']=(f'{wins}/{n} targets reached ({wins*100/n:.0f}%) in historical monitored setups; not a forecast' if n>=10 else f'Collecting data ({n}/10 completed outcomes)')
     return assessed
 
+def detect_weekly_clean_gap(candles, i):
+    """Independent three-candle reversal: overlapping outer bodies, empty middle wick range.
+    Input is chronological, fully closed candles only. No future bars used.
+    """
+    if i < 7 or i >= len(candles):
+        return None
+    a, b, c = candles[i-2:i+1]
+    run = candles[i-7:i-1]  # five prior candles plus first outer candle
+    o1, c1, o3, c3 = (float(a['open']), float(a['close']), float(c['open']), float(c['close']))
+    low = max(min(o1,c1), min(o3,c3))
+    high = min(max(o1,c1), max(o3,c3))
+    closes = [float(x['close']) for x in run]
+    normal = sum(float(x['high'])-float(x['low']) for x in run)/len(run)
+    if normal <= 0:
+        return None
+    if c1 > o1 and c3 < o3:
+        direction, previous = 'bearish', 'bullish'
+        high = min(high, float(b['low']))
+        if sum(y>x for x,y in zip(closes,closes[1:])) < 4 or closes[-1]-closes[0] < 1.25*normal:
+            return None
+        if max(float(x['high']) for x in (a,b,c)) < max(float(x['high']) for x in run):
+            return None
+    elif c1 < o1 and c3 > o3:
+        direction, previous = 'bullish', 'bearish'
+        low = max(low, float(b['high']))
+        if sum(y<x for x,y in zip(closes,closes[1:])) < 4 or closes[0]-closes[-1] < 1.25*normal:
+            return None
+        if min(float(x['low']) for x in (a,b,c)) > min(float(x['low']) for x in run):
+            return None
+    else:
+        return None
+    if high-low <= max(1e-12, normal*0.05):
+        return None
+    return {'name':'GAP SIGNAL', 'direction':direction, 'confirmation_date':c['datetime'],
+            'confirmation_close':c3, 'gap_low':low, 'gap_high':high,
+            'run_direction':previous, 'score':0.0}
+
+
+def weekly_clean_gap_setups(candles, interval, grp):
+    if interval != '1week' or str(grp).upper() != 'FOREX':
+        return []
+    return [p for i in range(max(7,len(candles)-9),len(candles))
+            if (p:=detect_weekly_clean_gap(candles,i)) is not None]
+
+
 def build_pattern_signal(symbol, interval, grp="FOREX", force_refresh=False):
     if interval == "3h":
         return None, "3H signal scanning has been disabled for all markets."
@@ -8813,6 +8863,8 @@ def build_pattern_signal(symbol, interval, grp="FOREX", force_refresh=False):
     if interval in ('3h', '4h'):
         found, _ = edo_filter_lower_tf_signals(symbol, grp, interval, found)
 
+    found.extend(weekly_clean_gap_setups(closed_candles, interval, grp))
+
     # Most recent closed candle first; on the same candle, Gap Retest wins.
     found.sort(
         key=lambda p: (
@@ -8851,7 +8903,12 @@ def build_pattern_signal(symbol, interval, grp="FOREX", force_refresh=False):
     bearish = [p for p in current_patterns if p["direction"] == "bearish"]
     current_rr = [p for p in current_patterns if p.get("name") == "RR — RAILWAY TRACKS"]
 
-    if current_rr and len(current_patterns) == len(current_rr):
+    current_gap = [p for p in current_patterns if p.get('name') == 'GAP SIGNAL']
+    if current_gap and len(current_gap) == len(current_patterns) and not (bullish and bearish):
+        signal = 'GAP SIGNAL — ' + ('BUY' if bullish else 'SELL')
+        icon, css = '🟡', 'weeklygapgold'
+        summary = 'Clean Weekly Forex gap reversal confirmed; review the chart.'
+    elif current_rr and len(current_patterns) == len(current_rr):
         rr = current_rr[0]
         rr_side = "BUY" if rr.get("direction") == "bullish" else "SELL"
         signal = f"RR DAILY — {rr_side}"
@@ -9398,7 +9455,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
             print("push attempt audit error", exc)
 
         bullish = p["direction"] == "bullish"
-        icon = "🔵" if p.get("name") == "RR — RAILWAY TRACKS" else ("🟢" if bullish else "🔴")
+        icon = "🟡" if p.get("name") == "GAP SIGNAL" else ("🔵" if p.get("name") == "RR — RAILWAY TRACKS" else ("🟢" if bullish else "🔴"))
         direction_word = "BULLISH" if bullish else "BEARISH"
 
         if p.get("higher_tf_filter"):
@@ -9415,7 +9472,11 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
         else:
             trend_line = ""
 
-        if p.get("name") == "RR — RAILWAY TRACKS":
+        if p.get("name") == "GAP SIGNAL":
+            push_body = (f"Weekly Forex GAP SIGNAL — {direction_word}. "
+                         f"Previous {p['run_direction']} trend; clean gap {p['gap_low']:.5f} – {p['gap_high']:.5f}. "
+                         f"Confirmed {edo_signal_close_perth(confirmation_date, interval, grp)}. Review chart.")
+        elif p.get("name") == "RR — RAILWAY TRACKS":
             rr_side = "BUY" if bullish else "SELL"
             push_body = (
                 f"RR — RAILWAY TRACKS confirmed on AUD/USD DAILY "
@@ -9800,6 +9861,7 @@ def collect_closed_pattern_setups(symbol, interval, grp="FOREX"):
             symbol, interval, rp.get("rejection_reason", "")
         )
 
+    setups.extend(weekly_clean_gap_setups(closed_candles, interval, grp))
     return setups, latest_closed_date, None
 
 
@@ -12935,7 +12997,7 @@ def edo_history_page():
     stats=edo_perf_stats([r for r in p['trades'] if r['time']>=cutoff]) if p else None
     stamp=datetime.fromtimestamp(updated,ZoneInfo('Australia/Perth')).strftime('%d %b %Y %H:%M AWST') if updated else ''
     return render_template_string('''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>EdoSignal Performance</title><style>
-    body{background:#07111f;color:#eef6ff;font:16px Arial,sans-serif;max-width:850px;margin:auto;padding:16px} .card{background:#14243a;border-radius:14px;padding:16px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.metric{font-size:24px;font-weight:bold;margin:6px 0}.muted{color:#b8c9df;font-size:13px}.up{color:#55e1a5}.down{color:#ff8790}a{color:#8acaff}button,select,.tab{background:#284463;color:white;padding:9px;border:0;border-radius:7px;text-decoration:none}.active{background:#1767ad}.tabs{display:flex;gap:6px;flex-wrap:wrap}table{width:100%;border-collapse:collapse}td,th{padding:9px;text-align:left;border-bottom:1px solid #33465b}td:last-child{text-align:right}svg{width:100%;height:auto}</style></head><body><a href="/">← Back</a><h2>Trading Performance · V23</h2>
+    body{background:#07111f;color:#eef6ff;font:16px Arial,sans-serif;max-width:850px;margin:auto;padding:16px} .card{background:#14243a;border-radius:14px;padding:16px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.metric{font-size:24px;font-weight:bold;margin:6px 0}.muted{color:#b8c9df;font-size:13px}.up{color:#55e1a5}.down{color:#ff8790}a{color:#8acaff}button,select,.tab{background:#284463;color:white;padding:9px;border:0;border-radius:7px;text-decoration:none}.active{background:#1767ad}.tabs{display:flex;gap:6px;flex-wrap:wrap}table{width:100%;border-collapse:collapse}td,th{padding:9px;text-align:left;border-bottom:1px solid #33465b}td:last-child{text-align:right}svg{width:100%;height:auto}</style></head><body><a href="/">← Back</a><h2>Trading Performance · V24</h2>
     {% if not p %}<div class="card">No MT5 performance data received yet. Start the read-only desktop bridge. No results are estimated.</div>{% else %}
     <form method="get"><input type="hidden" name="period" value="{{period}}"><select name="account" onchange="this.form.submit()">{% for u,a in snapshots %}<option value="{{a.account}}" {% if a.account==p.account %}selected{% endif %}>{{a.mode}} · {{a.currency}} · {{a.account[:8]}}</option>{% endfor %}</select><noscript><button>View</button></noscript></form>
     <p class="muted">Last sync: {{stamp}} · {% if stale %}<span class="down">Offline / stale data</span>{% else %}Recently synced{% endif %} · Account currency {{p.currency}}</p>
