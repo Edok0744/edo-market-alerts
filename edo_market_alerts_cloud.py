@@ -1690,7 +1690,7 @@ a{text-decoration:none}
 .neutral{color:#8ca7bf}
 .entry4h{color:#aeb8c2}
 .rrblue{color:#4da3ff}
-.weeklygapgold{color:#eab308}
+.weeklygaplime{color:#b8f34a}
 .starcyan{color:#22e6db}
 .monthlypink{color:#FF4FD8;text-shadow:0 0 10px rgba(255,79,216,.33)}
 .error{color:#ff8a96;font-weight:800}
@@ -6527,7 +6527,7 @@ def describe_setup(p, interval=None, grp=None):
     direction_word = "Bullish" if bullish else "Bearish"
 
     if p['name'] == 'GAP SIGNAL':
-        icon, css = '🟡', 'weeklygapgold'
+        icon, css = '🟩', 'weeklygaplime'
         detail = f"Clean Weekly gap after a {p['run_direction']} trend • middle wick excluded • closed confirmation"
         level_text = f"Gap: {p['gap_low']:.5f} – {p['gap_high']:.5f} • Close: {p['confirmation_close']:.5f}"
     elif p['name'] == EDO_MONTHLY_SMALL_REVERSAL_NAME:
@@ -8906,7 +8906,7 @@ def build_pattern_signal(symbol, interval, grp="FOREX", force_refresh=False):
     current_gap = [p for p in current_patterns if p.get('name') == 'GAP SIGNAL']
     if current_gap and len(current_gap) == len(current_patterns) and not (bullish and bearish):
         signal = 'GAP SIGNAL — ' + ('BUY' if bullish else 'SELL')
-        icon, css = '🟡', 'weeklygapgold'
+        icon, css = '🟩', 'weeklygaplime'
         summary = 'Clean Weekly Forex gap reversal confirmed; review the chart.'
     elif current_rr and len(current_patterns) == len(current_rr):
         rr = current_rr[0]
@@ -9401,8 +9401,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
         if current is None or pattern_push_priority(p) > pattern_push_priority(current):
             best_by_family[family_key] = p
 
-    # Daily per-pair push limit remains unchanged; reserve it for Gap Retest
-    # when multiple families confirm on this newest closed candle.
+    # Prioritize stronger patterns, without limiting the number per pair/day.
     prioritized_patterns = sorted(
         best_by_family.values(),
         key=lambda p: (pattern_push_priority(p), p.get("score", 0)),
@@ -9413,15 +9412,8 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
         if not confirmation_date:
             continue
 
-        # Edo rule: once this pair has produced ANY automatic pattern/watch
-        # Pushover today (Perth day), do not send another for this pair today.
-        if not reserve_daily_pattern_push(grp, symbol, p):
-            print(
-                "daily pair push suppressed",
-                grp, symbol, p.get("name"), p.get("direction"), perth_day_string()
-            )
-            continue
-
+        # Each distinct confirmed pattern may notify. The persistent unique
+        # pattern_notifications key below still prevents repeat notifications.
         try:
             with db_conn() as c:
                 c.execute(
@@ -9455,7 +9447,7 @@ def notify_new_pattern_setups(symbol, interval, patterns, latest_closed_date, gr
             print("push attempt audit error", exc)
 
         bullish = p["direction"] == "bullish"
-        icon = "🟡" if p.get("name") == "GAP SIGNAL" else ("🔵" if p.get("name") == "RR — RAILWAY TRACKS" else ("🟢" if bullish else "🔴"))
+        icon = "🟩" if p.get("name") == "GAP SIGNAL" else ("🔵" if p.get("name") == "RR — RAILWAY TRACKS" else ("🟢" if bullish else "🔴"))
         direction_word = "BULLISH" if bullish else "BEARISH"
 
         if p.get("higher_tf_filter"):
